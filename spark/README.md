@@ -232,6 +232,35 @@ Then run:
 scan 'crypto_scam_radar:symbol_state', {LIMIT => 5}
 ```
 
+## Batch curation and baselines (Parquet & HBase)
+
+To curate the raw HDFS archives (`/data/raw/crypto-market` and
+`/data/raw/cyber-certs`) into Snappy-compressed, date-partitioned Parquet under
+`/data/curated/`:
+
+```bash
+/opt/bigdata/spark/bin/spark-submit \
+  --master 'local[2]' \
+  --driver-memory 1g \
+  spark/batch_curate.py \
+  --dataset all
+```
+
+Then compute per-symbol robust baselines (median, MAD, mean, std, p95) from the
+curated market Parquet and optionally write them to HBase's `baseline` column
+family in `crypto_scam_radar:symbol_state`:
+
+```bash
+/opt/bigdata/spark/bin/spark-submit \
+  --master 'local[2]' \
+  --driver-memory 1g \
+  spark/batch_baselines.py \
+  --hbase-thrift-host 127.0.0.1 --hbase-thrift-port 9090
+```
+
+Omit `--hbase-thrift-host` to write only the Parquet baseline snapshot
+(`/data/curated/symbol-baselines`).
+
 ## Run the tests
 
 The unit tests use local Spark and do not need a live Kafka broker or HBase
