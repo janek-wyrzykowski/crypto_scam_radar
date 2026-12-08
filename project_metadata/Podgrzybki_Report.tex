@@ -1,0 +1,463 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.0cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage[section]{placeins}
+\usepackage{relsize}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,shapes.geometric,shapes.multipart}
+
+\emergencystretch=3em
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    urlcolor=blue!70!black,
+    pdftitle={Real-Time Crypto Scam Radar - Project Milestone 2 Report},
+    pdfauthor={Team Podgrzybki}
+}
+
+\captionsetup{font=small, labelfont=bf, skip=6pt}
+
+\definecolor{accentblue}{RGB}{32, 74, 135}
+\definecolor{vpsfill}{RGB}{255, 240, 240}
+\definecolor{ingestfill}{RGB}{244, 240, 252}
+\definecolor{speedfill}{RGB}{232, 244, 253}
+\definecolor{batchfill}{RGB}{255, 248, 232}
+\definecolor{servefill}{RGB}{235, 249, 238}
+
+% Compact monospace styling with clean line wrapping inside tables & prose
+\let\oldunderscore\_
+\renewcommand{\_}{\oldunderscore\allowbreak}
+\newcommand{\code}[1]{{\ttfamily\relsize{-1}\hyphenchar\font=`\-\relax #1}}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\title{\textbf{Real-Time Crypto Scam Radar}\\
+\large Project Milestone 2 Report}
+\author{Team Podgrzybki\\
+Piotr Jurczyk, Krzysztof Krawiec, Jan Wyrzykowski, Tomasz Żochowski\\
+\small Big Data Analytics, Warsaw University of Technology}
+\date{November 25, 2026}
+
+\begin{document}
+\maketitle
+
+This report documents the data acquisition, streaming pre-processing, archival storage, and system architecture delivered for Milestone 2 of the Real-Time Crypto Scam Radar project. Both live data feeds (Binance spot market tickers and Certificate Transparency domain streams) are ingested via Apache NiFi into Apache Kafka, archived concurrently to HDFS for batch analytics, and normalized in real time by two Apache Spark Structured Streaming jobs with per-symbol state persistence in Apache HBase.
+
+% ============================================================================
+\section{Updates to PM1 Report}
+% ============================================================================
+
+Practical deployment and load testing led to five technical revisions (Table~\ref{tab:pm1-updates}).
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{L{2.3cm} L{2.9cm} L{5.1cm} Y}
+\toprule
+\textbf{Area} & \textbf{PM1 Assumption} & \textbf{PM2 Implementation} & \textbf{Justification} \\
+\midrule
+\textbf{Two-Server Infrastructure} &
+Single Linux host (300--400~GB disk) running all components. &
+\textbf{Private Linux server}: Ubuntu 24.04.5 hosting the entire Big Data stack. \textbf{External VPS (home.pl)}: dedicated solely to \code{certstream-server-rust} and TCP forwarder. &
+Global CT log aggregation overloaded \code{tartaros} alongside NiFi, Kafka, Spark, HBase, and HDFS. Offloading CertStream to an external VPS isolates ingestion load and keeps the core cluster stable. \\
+\addlinespace
+\textbf{Binance Ingestion} &
+WebSocket trade stream ($\sim$100~tx/s, $\sim$3~GB/day). &
+NiFi polls Binance \code{/api\slash v3\slash ticker\slash 24hr} every 10~s, splits by symbol, and currently samples 1\% (\code{mod 100}) into Kafka \code{crypto-market}, resulting in around 160 MB of data per day. &
+Avoids managing high-churn WebSocket subscriptions and provides uniform 24h rolling metrics. Temporary 1\% sampling ensures that there will be no need to flush the storage throughout the project. \\
+\addlinespace
+\textbf{Certificate Feed Format} &
+Full 3~KB JSON certificate objects polled directly by NiFi ($\sim$200~MB / day ). &
+VPS runs \code{certstream-server-rust} (\code{/domains-only} endpoint) with a batched TCP forwarder (500~rows or 1~s); NiFi extracts individual domains and filters for \code{crypto} before publishing plain domain strings to \code{cyber-certs}. Result: around 2.5 MB of domain data per day. &
+Public CertStream feeds are unstable. Self-hosting and emitting domain-only strings cuts network and storage overhead while preserving the most important information for analyses. \\
+\addlinespace
+\textbf{HBase Storage Policy} &
+Persist all raw telemetry in HBase and HDFS. &
+HBase stores only the \textbf{latest accepted state per symbol} (\code{symbol\_state}); full raw streams are archived as hourly \code{.jsonl} files in HDFS. &
+Eliminates unbounded HBase write amplification while keeping raw history in HDFS for batch jobs and fast key-value state in HBase. \\
+\addlinespace
+\textbf{Dual Spark Jobs \& Consumer Groups} &
+Single Spark job consuming both streams. &
+Two decoupled Spark Structured Streaming jobs with explicit Kafka consumer groups separate from NiFi's HDFS archivers. &
+Decouples schema evolution and restarts between market and certificate streams while allowing Kafka to fan out cleanly to both Speed (Spark) and Batch (NiFi $\rightarrow$ HDFS) paths. \\
+\bottomrule
+\end{tabularx}
+\caption{Technical revisions from PM1 to PM2 and their justifications.}
+\label{tab:pm1-updates}
+\end{table}
+
+% ============================================================================
+\section{Conceptual Data Model}
+% ============================================================================
+
+The system revolves around two streaming domains (\textbf{Binance} and \textbf{Certificates}) that converge around \textbf{Anomaly Detection.} (Figure~\ref{fig:er-model}).
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    entity/.style={
+        rectangle split, rectangle split parts=2,
+        draw=accentblue, thick, rounded corners=2pt,
+        rectangle split part fill={accentblue!10, white},
+        align=left, font=\scriptsize, inner sep=4.5pt,
+        minimum width=3.7cm
+    },
+    planned/.style={
+        entity, dashed,
+        rectangle split part fill={batchfill, batchfill!40}
+    },
+    rel/.style={-{Stealth[length=2.2mm]}, thick, draw=black!75},
+    plannedrel/.style={-{Stealth[length=2.2mm]}, thick, dashed, draw=black!55},
+    lbl/.style={font=\tiny\itshape, align=center, fill=white, inner sep=1.5pt}
+]
+    % Row 1: Binance Market Track
+    \node[entity] (bpoll) {
+        \textbf{BINANCE\_POLL} \emph{(NiFi, 10s)}
+        \nodepart{second}
+        \underline{poll\_id} (UUID)\\
+        poll\_received\_at\\
+        response\_bytes
+    };
+
+    \node[entity, right=2.1cm of bpoll] (ticker) {
+        \textbf{MARKET\_TICKER} \emph{(Kafka)}
+        \nodepart{second}
+        symbol (from Binance, e.g. BTCUSDT)\\
+        last\_price, quote\_volume, trade\_count\\
+        exchange\_close\_time\_ms\\
+        price\_return\_\%, rolling 24h deltas\\
+        is\_valid, validation\_errors, poll\_id
+    };
+
+    \node[entity, right=2.2cm of ticker] (state) {
+        \textbf{SYMBOL\_STATE} \emph{(HBase)}
+        \nodepart{second}
+        \underline{symbol} (RowKey)\\
+        \code{latest:*} (newest price \& deltas)\\
+        \code{meta:kafka\_timestamp\_ms}\\
+        \code{baseline:*} \emph{(planned PM3)}
+    };
+
+    % Row 2: CertStream Track -> Correlated Alerts (aligned to tallest Row 1 node)
+    \node[entity, below=1.5cm of ticker] (cert) {
+        \textbf{CERT\_DOMAIN} \emph{(Kafka)}
+        \nodepart{second}
+        domain (normalized, e.g. *crypto*)\\
+        kafka\_timestamp, partition, offset\\
+        is\_valid, validation\_errors\\
+        raw\_value, poll\_id
+    };
+
+    \node[entity] (cbatch) at (bpoll |- cert) {
+        \textbf{CERTSTREAM\_BATCH} \emph{(TCP)}
+        \nodepart{second}
+        \underline{poll\_id} (batch UUID)\\
+        poll\_received\_at\\
+        response\_bytes
+    };
+
+    \node[planned] (anomaly) at (state |- cert) {
+        \textbf{ANOMALY\_EVENT} \emph{(HBase, PM3)}
+        \nodepart{second}
+        \underline{anomaly\_id} (RowKey)\\
+        \code{signal:*} (z-scores, severity)\\
+        \code{source:*} (symbol, domains)
+    };
+
+    % Market Track Relationships
+    \draw[rel] (bpoll) -- node[lbl, above]{1 : N\\splits into} (ticker);
+    \draw[rel] (ticker) -- node[lbl, above]{N : 1\\updates latest} (state);
+
+    % CertStream Track & Correlation Relationships
+    \draw[rel] (cbatch) -- node[lbl, above]{1 : N\\splits \& filters} (cert);
+    \draw[plannedrel] (cert) -- node[lbl, above]{M : N\\correlates with} (anomaly);
+    \draw[plannedrel] (state) -- node[lbl, right, xshift=2pt]{1 : N\\triggers} (anomaly);
+\end{tikzpicture}%
+}
+\caption{Conceptual Data Model reflecting the live two-stream pipeline. Solid entities are populated in PM2; dashed entities/column families are provisioned in HBase for PM3 correlation.}
+\label{fig:er-model}
+\end{figure}
+
+\begin{itemize}[leftmargin=1.4em, itemsep=1.5pt, topsep=3pt]
+    \item \textbf{\code{BINANCE\_POLL} $\rightarrow$ \code{MARKET\_TICKER} (1:N):} Every 10-second NiFi HTTP poll to Binance receives a unique \code{poll\_id} (propagated with \code{poll\_received\_at} and \code{response\_bytes} via Kafka headers) and splits into individual per-symbol ticker messages (\code{crypto-market} $\rightarrow$ \code{crypto-processed}).
+    \item \textbf{\code{MARKET\_TICKER} $\rightarrow$ \code{SYMBOL\_STATE} (N:1):} Rather than storing every snapshot in HBase, Spark deduplicates each micro-batch by Binance's \code{symbol} identifier and upserts only the newest accepted state into one row per symbol in \code{crypto\_scam\_radar:symbol\_state} (column families \code{latest}, \code{meta}, and reserved \code{baseline}).
+    \item \textbf{\code{CERTSTREAM\_BATCH} $\rightarrow$ \code{CERT\_DOMAIN} (1:N):} Each batched TCP payload arriving from the \code{home.pl} CertStream forwarder is stamped with a batch \code{poll\_id}, split by NiFi into individual domain names, filtered for \code{crypto}, and normalized by Spark (\code{cyber-certs} $\rightarrow$ \code{cyber-certs-processed}).
+    \item \textbf{\code{SYMBOL\_STATE} + \code{CERT\_DOMAIN} $\rightarrow$ \code{ANOMALY\_EVENT} (1:N / M:N, PM3):} In Milestone 3, abnormal symbol deviations against batch baselines (\code{baseline} CF) correlated with bursts of suspicious domains will write alert records to HBase \code{crypto\_scam\_radar:anomaly\_events} (column families \code{signal} and \code{source}, already provisioned).
+\end{itemize}
+
+% ============================================================================
+\section{Description of Data Sets}
+% ============================================================================
+
+Table~\ref{tab:datasets-overview} summarizes both active data sources, followed by record schemas and machine learning feature definitions in Table~\ref{tab:features}.
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{L{2.5cm} Y Y}
+\toprule
+\textbf{Property} & \textbf{Dataset 1: Binance 24h Market Tickers} & \textbf{Dataset 2: CertStream Certificate Domains} \\
+\midrule
+\textbf{Data category} &
+Cryptocurrency spot market telemetry (rolling 24-hour price, volume, and trade counts). &
+Cybersecurity telemetry (newly observed SSL/TLS domain names from public Certificate Transparency logs). \\
+\addlinespace
+\textbf{Inflow rate \& volume} &
+NiFi polls Binance every \textbf{10~s} ($\sim$2,000--3,000 symbols/poll, $\sim$1.9~MB HTTP response). With current ~2\% dev sampling (\code{mod 60}), $\sim$25--35 messages/10~s enter Kafka \code{crypto-market} ($\sim$2.5--3.5~msg/s). &
+Continuous WebSocket push batched at up to \textbf{500 events or 1.0~s} over TCP from the \code{home.pl} VPS. NiFi splits individual domains and filters by keyword \code{crypto} before publishing to \code{cyber-certs}. \\
+\addlinespace
+\textbf{Time period} &
+Live continuous stream (active since Nov 2026); 7-day Kafka retention + hourly HDFS archive (\code{/data\slash raw/}, 13.1~MB archived as of Nov 25). &
+Live continuous stream (active since Nov 2026); 7-day Kafka retention + hourly HDFS archive (\code{/data\slash raw\slash cyber-certs/}). \\
+\addlinespace
+\textbf{Source format} &
+JSON array (REST) $\rightarrow$ flat UTF-8 JSON object per symbol in Kafka; wrapped as \code{\{"timestamp":..., "value":...\}} NDJSON in HDFS. &
+NDJSON (\code{domains-only} WS/TCP) $\rightarrow$ plain UTF-8 domain string per Kafka message; JSON output in \code{cyber-certs-processed}. \\
+\addlinespace
+\textbf{Data quality assessment} &
+Numeric fields arrive as strings or numbers; Spark casts explicitly and flags bad records non-destructively (\code{is\_valid}, \code{validation\_errors}) while keeping \code{raw\_value}. Out-of-order/duplicate snapshots (\code{close\_time} $\le$ \code{prev}) are ignored for state updates. Rolling 24h deltas can legitimately be negative as old trades exit the 24h window. &
+High global CT noise mitigated by NiFi keyword routing (\code{crypto}); broader regex/fuzzy matching is planned. \code{batch\_forwarder.py} buffers in memory with TCP auto-reconnect. Spark flags \code{missing\_domain}, \code{domain\_too\_long} ($>$253 chars), and \code{domain\_contains\_whitespace} without dropping rows. \\
+\bottomrule
+\end{tabularx}
+\caption{Summary of active data sources and quality assessment.}
+\label{tab:datasets-overview}
+\end{table}
+
+\subsection{Record Features and Machine Learning Transformations}
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{L{2.8cm} L{6.4cm} Y}
+\toprule
+\textbf{Stream} & \textbf{Key Normalized Features} & \textbf{Transformations Applied / Planned for ML} \\
+\midrule
+\textbf{Binance Market}\newline(\code{crypto-\allowbreak processed}) &
+\emph{Metadata:} \code{kafka\_timestamp}, \code{partition}, \code{offset}, \code{poll\_id}, \code{response\_bytes}, \code{is\_valid}, \code{validation\_errors}, \code{raw\_value}.\newline
+\emph{Raw:} \code{symbol}, \code{last\_price} ($>0$), \code{price\_change\_percent}, \code{quote\_volume} ($\ge 0$), \code{trade\_count} ($\ge 0$), \code{exchange\_close\_time\_ms}.\newline
+\emph{Engineered deltas:} \code{snapshot\_interval\_seconds}, \code{price\_return\_percent}, \code{net\_trade\_count\_delta}, \code{net\_trade\_count\_per\_second}, \code{net\_quote\_volume\_delta}, \code{net\_quote\_volume\_per\_second}, \code{snapshot\_comparison\_status}. &
+\textbf{Applied (Spark):} Flat JSON map parsing, symbol canonicalization (\code{trim}+\code{upper}), explicit numeric casting, validation tagging, and per-symbol stateful sorting + delta/rate calculation via \code{apply\-In\-Pandas\-With\-State}.\newline
+\textbf{Planned (PM3):} Rolling z-scores against HBase batch baselines (\code{return\_zscore}, \code{volume\_rate\_zscore}, \code{trade\_rate\_zscore}). \\
+\addlinespace
+\textbf{CertStream}\newline(\code{cyber-\allowbreak certs-\allowbreak processed}) &
+\emph{Metadata:} \code{kafka\_timestamp}, \code{partition}, \code{offset}, \code{poll\_id}, \code{response\_bytes}, \code{is\_valid}, \code{validation\_errors}, \code{raw\_value}.\newline
+\emph{Normalized:} \code{domain} (trimmed, lowercased, trailing dot removed). &
+\textbf{Applied (NiFi + Spark):} Line splitting, JSON \code{data} array extraction, \code{crypto} content routing, lowercase/dot normalization, length and whitespace validation.\newline
+\textbf{Planned (PM3):} Brand/ticker fuzzy-match distance (Levenshtein), lexical entropy, TLD risk encoding, and sliding-window issuance rate aggregation per ecosystem. \\
+\bottomrule
+\end{tabularx}
+\caption{Record features and ML pre-processing transformations for both streams.}
+\label{tab:features}
+\end{table}
+
+\FloatBarrier
+
+\noindent\textbf{Independent vs.\ Dependent Features (for Planned Classification / Anomaly Detection):}
+\begin{itemize}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+    \item \textbf{Independent features:} Market delta/velocity features (\code{price\_return\_percent}, \code{net\_trade\_count\_per\_second}, \code{net\_quote\_volume\_per\_second}, \code{price\_change\_percent}, and planned baseline z-scores) combined with certificate domain features (fuzzy similarity to major crypto brands/tickers, domain lexical entropy, TLD category, and windowed certificate issuance counts).
+    \item \textbf{Dependent features (targets, PM3):} (1) Continuous/binary market anomaly indicator (\code{is\_market\_anomaly}), (2) binary phishing/typosquatting domain label (\code{is\_suspicious\_domain}), and (3) fused campaign alert class (\code{is\_scam\_campaign}) persisted to \code{anomaly\_events}.
+\end{itemize}
+
+% ============================================================================
+\section{Data Acquisition and Transformation}
+% ============================================================================
+
+\subsection{Acquisition and Archival Strategy (External VPS + Apache NiFi 2.12.0)}
+
+\begin{enumerate}[leftmargin=1.4em, itemsep=2pt, topsep=2pt]
+    \item \textbf{Binance Market Ingestion \& Direct Batch Fork:} NiFi executes \code{InvokeHTTP} every 10~s against \code{https://api.\allowbreak binance.com\slash api\slash v3\slash ticker\slash 24hr} (well within Binance's weight-based rate limits) and attaches \code{poll\_id}, \code{poll\_received\_at}, and \code{response\_bytes}. A stateful Groovy \code{ExecuteScript} processor increments a poll counter: every 10~s poll is tagged \code{send.kafka=true}, while every 60th poll (once per 10~minutes) is cloned with \code{send.hdfs=true}. After \code{SplitJson} (\code{\$.*}), \code{RouteOnAttribute} sends all live tickers to Kafka \code{crypto-\allowbreak market} (\code{acks=all}) and routes the 10-minute snapshots directly into HDFS archival. Failed HTTP/split/publish events route to structured \code{LogMessage} sinks (note: HTTP \code{Retry} is currently logged rather than looped).
+    \item \textbf{CertStream Ingestion:} On the \textbf{home.pl VPS}, Docker runs \code{ghcr.io\slash reloading01\slash certstream-\allowbreak server-\allowbreak rust:\allowbreak latest} on port \code{8080}, while \code{python\slash batch\_forwarder.py} (\code{certstream}, \code{python-\allowbreak dotenv}, \code{queue}, \code{threading}, \code{socket}) subscribes to \code{ws://localhost:\allowbreak 8080\slash domains-\allowbreak only} and flushes batches of 500 events or 1.0~s over TCP to \code{tartaros:\allowbreak 9999}. On \code{tartaros}, NiFi \code{ListenTCP} receives the NDJSON batches, runs \code{SplitText} (1 line/FlowFile) and \code{SplitJson} (\code{JsonPath:\ data}) to emit individual domains, filters with \code{RouteOnContent} (\code{crypto}), and publishes transactionally to Kafka \code{cyber-\allowbreak certs}.
+    \item \textbf{Automated HDFS Raw Archival:} Both feeds archive to HDFS via \code{ReplaceText} $\rightarrow$ \code{MergeContent} (up to 10,000 entries, 128~MB, or 15~min) $\rightarrow$ \code{PutHDFS}. Market snapshots branch directly from NiFi every 10~minutes into daily UTC folders (\code{/data\slash raw\slash crypto-\allowbreak market\slash yyyy\slash MM\slash dd/}) wrapped with \code{poll\_id} and \code{poll\_received\_at}; certificate domains are consumed from Kafka (group \code{cyber-\allowbreak certs-\allowbreak nifi}) into hourly UTC folders (\code{/data\slash raw\slash cyber-\allowbreak certs\slash yyyy\slash MM\slash dd\slash HH/}).
+\end{enumerate}
+
+\subsection{Stream Transformation (Apache Spark 3.5.9) and Storage Strategy}
+
+Two PySpark Structured Streaming jobs (10-second micro-batches, \code{spark-\allowbreak sql-\allowbreak kafka-\allowbreak 0-10\_2.12:\allowbreak 3.5.9}) consume Kafka with dedicated consumer groups:
+\begin{itemize}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+    \item \textbf{Market Stream (\code{spark\slash streaming.py}, group \code{crypto-\allowbreak market-\allowbreak spark}):} Calls \code{normalize\_records} for schema parsing and non-destructive validation, then \code{add\_market\_snapshot\_deltas} using \code{groupBy("symbol").\allowbreak apply\-In\-Pandas\-With\-State} to maintain checkpointed per-symbol state (\code{close\_time}, \code{last\_price}, \code{trade\_count}, \code{quote\_volume}). Snapshots are sorted by \code{exchange\_close\_time\_ms} and tagged \code{baseline}, \code{compared}, or \code{duplicate\_or\_out\_of\_order}. Inside \code{foreachBatch}, each cached micro-batch is published to Kafka \code{crypto-\allowbreak processed} (at-least-once) and optionally upserted into HBase \code{crypto\_scam\_radar:\allowbreak symbol\_state} via \code{select\_latest\_market\_state} and \code{HBase\-State\-Writer} (\code{happybase} over Thrift \code{:9090}), which pre-checks existing \code{exchange\_close\_time\_ms} and \code{kafka\_timestamp\_ms} to block stale/replayed writes.
+    \item \textbf{Certificate Stream (\code{spark\slash certificates\_streaming.py}, group \code{cyber-\allowbreak certs-\allowbreak spark}):} Reuses \code{normalize\_records} to filter \code{cyber-\allowbreak certs}, canonicalize domains (trim, lowercase, strip trailing dot), validate syntax constraints, and publish enriched JSON records to Kafka \code{cyber-\allowbreak certs-\allowbreak processed}.
+\end{itemize}
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{L{2.3cm} L{3.5cm} Y L{2.5cm}}
+\toprule
+\textbf{Storage Layer} & \textbf{Technology \& Format} & \textbf{Schema / Path \& Retention} & \textbf{Status} \\
+\midrule
+Event Broker & Apache Kafka 3.6.1 (JSON / plain domain) & \code{crypto-\allowbreak market} (2~part.), \code{cyber-\allowbreak certs}, \code{crypto-\allowbreak processed}, \code{cyber-\allowbreak certs-\allowbreak processed}; RF=1, 7-day retention (\code{168h}). & Implemented \\
+\addlinespace
+Stream State & Spark Checkpoints & Local checkpoint dirs storing Kafka offsets and per-symbol stateful snapshots. & Implemented \\
+\addlinespace
+Serving Store & Apache HBase 2.5.16 on HDFS (Thrift \code{:9090}) & \code{crypto\_scam\_radar:\allowbreak symbol\_state} (CFs: \code{latest}, \code{meta}, \code{baseline}); \code{anomaly\_events} (CFs: \code{signal}, \code{source}). & \code{latest}/\code{meta} live; rest provisioned \\
+\addlinespace
+Batch Archive & Apache Hadoop HDFS 3.3.6 (\code{dfs.replication=1}) & \code{/data\slash raw\slash crypto-\allowbreak market\slash yyyy\slash MM\slash dd\slash *.jsonl} (10-min polls) and \code{/data\slash raw\slash cyber-\allowbreak certs\slash yyyy\slash MM\slash dd\slash HH\slash *.jsonl}. & Implemented \\
+\bottomrule
+\end{tabularx}
+\caption{Storage strategy across streaming, serving, and archival layers.}
+\label{tab:storage}
+\end{table}
+
+% ============================================================================
+\section{System Architecture}
+% ============================================================================
+
+The system implements a \textbf{Lambda Architecture} split across two physical/virtual hosts (Figure~\ref{fig:architecture}): the \textbf{home.pl VPS} handles heavy CertStream CT aggregation, while the \textbf{private Linux server (\code{tartaros})} runs ingestion, Kafka buffering, parallel \textbf{Speed} (Spark) and \textbf{Batch} (HDFS archive + planned Spark Batch) layers, and the \textbf{Serving} layer (HBase). Note that Kafka's 7-day retention also supports short-window Kappa-style replay (\code{--starting-offsets earliest} with a fresh checkpoint) for operational recovery, complementing long-term HDFS batch storage.
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    box/.style={
+        rectangle, draw=accentblue, thick, rounded corners=3pt,
+        fill=white, align=center, font=\scriptsize, inner sep=5pt,
+        minimum width=2.4cm, minimum height=1.0cm
+    },
+    pbox/.style={box, dashed},
+    store/.style={
+        cylinder, shape border rotate=90, draw=accentblue, thick,
+        aspect=0.22, fill=white, align=center, font=\scriptsize,
+        inner sep=4.5pt, minimum width=2.3cm, minimum height=1.05cm
+    },
+    arr/.style={-{Stealth[length=2.2mm]}, thick, draw=black!80},
+    parr/.style={-{Stealth[length=2.2mm]}, thick, dashed, draw=black!55},
+    layer/.style={rectangle, rounded corners=4pt, draw=black!35, inner xsep=10pt, inner ysep=16pt},
+    host/.style={rectangle, rounded corners=5pt, draw=black!65, thick, inner sep=13pt},
+    llbl/.style={font=\scriptsize\bfseries, anchor=north west, yshift=-1pt},
+    hlbl/.style={font=\scriptsize\bfseries, anchor=south west, yshift=2pt},
+    elbl/.style={font=\tiny, fill=white, inner sep=1.2pt, align=center}
+]
+    % Column 1: External Sources & VPS (stacked vertically for compact width)
+    \node[box] (bin) {\textbf{Binance REST API}\\24h Rolling Tickers};
+    \node[box, below=1.4cm of bin] (ctl) {\textbf{Public CT Logs}};
+    \node[box, below=1.05cm of ctl] (cs) {\textbf{CertStream Rust}\\Docker (\code{:8080})};
+    \node[box, below=0.55cm of cs] (fwd) {\textbf{batch\_forwarder.py}\\500 ev / 1s TCP};
+
+    % Column 2: NiFi (center of Ingestion)
+    \node[box, right=1.35cm of ctl, yshift=0.35cm, minimum width=2.6cm] (nifi) {
+        \textbf{Apache NiFi 2.12.0}\\
+        Binance 10s + Groovy fork\\
+        ListenTCP \code{:9999} + Filter
+    };
+
+    % Column 3: Kafka In (top) & HDFS (bottom)
+    \node[store, right=1.25cm of nifi, yshift=1.45cm] (kin) {\textbf{Kafka 3.6.1 In}\\\code{crypto-market}\\\code{cyber-certs}};
+    \node[store, below=1.85cm of kin] (hdfs) {\textbf{HDFS 3.3.6}\\\code{/data/raw/*}\\Daily mkt / hourly cert};
+
+    % Column 4: Spark Speed (top) & Spark Batch (bottom)
+    \node[box, right=1.1cm of kin, minimum width=2.6cm] (sparks) {
+        \textbf{Spark 3.5.9 Speed}\\
+        \code{streaming.py}\\
+        \code{certificates\_streaming.py}
+    };
+    \node[pbox] (sparkb) at (sparks |- hdfs) {\textbf{Spark Batch (PM3)}\\Baselines \& ML};
+
+    % Column 5: Kafka Out (top) & HBase / UI (right)
+    \node[store, right=0.95cm of sparks] (kout) {\textbf{Kafka Out}\\\code{crypto-processed}\\\code{cyber-certs-proc.}};
+    \node[store, right=1.0cm of kout] (hbase) {\textbf{HBase 2.5.16}\\Thrift \code{:9090}\\\code{symbol\_state}\\\code{anomaly\_events}};
+    \node[pbox] (ui) at (hbase |- sparkb) {\textbf{Dashboard \& Alerts}\\(Planned PM3)};
+
+    % Background Layers & Host Frames
+    \begin{scope}[on background layer]
+        \node[host, fill=vpsfill, fit=(cs)(fwd), label={[hlbl]north west:{VPS (home.pl)}}] {};
+        \node[layer, fill=ingestfill, fit=(nifi)(kin), label={[llbl]north west:{Ingestion \& Broker}}] (ingbox) {};
+        \node[layer, fill=speedfill, fit=(sparks)(kout), label={[llbl]north west:{LAMBDA: Speed Layer (Implemented)}}] (spdbox) {};
+        \node[layer, fill=batchfill, fit=(hdfs)(sparkb), label={[font=\scriptsize\bfseries, anchor=south west, yshift=1pt]south west:{LAMBDA: Batch Layer (Archive Live, Jobs PM3)}}] (batbox) {};
+        \node[layer, fill=servefill, fit=(hbase)(ui), label={[llbl]north west:{LAMBDA: Serving Layer}}] (srvbox) {};
+        \node[host, draw=accentblue, fill=none, fit=(ingbox)(spdbox)(batbox)(srvbox), label={[hlbl, text=accentblue]north west:{Private Linux Server (tartaros --- Ubuntu 24.04.5, i7-4710HQ, 7.7 GiB RAM, 98 GB LVM)}}] {};
+    \end{scope}
+
+    % External -> Ingestion
+    \draw[arr] (bin.east) -| node[elbl, above, pos=0.25]{HTTPS 10s} (nifi.north);
+    \draw[arr] (ctl) -- (cs);
+    \draw[arr] (cs) -- node[elbl, right]{WS} (fwd);
+    \draw[arr] (fwd.east) -| node[elbl, below, pos=0.25]{TCP :9999} (nifi.south);
+
+    % Ingestion -> Speed & Batch Fork
+    \draw[arr] (nifi.east) -- ++(0.35,0) |- node[elbl, above, pos=0.72]{all live} (kin.west);
+    \draw[arr] (nifi.east) -- ++(0.35,0) |- node[elbl, below, pos=0.72]{10-min Binance} (hdfs.west);
+    \draw[arr] (kin.south) -- node[elbl, right, xshift=1pt]{\code{cyber-certs}\\(NiFi archiver)} (hdfs.north);
+
+    % Speed Layer -> Kafka Out & HBase (routed cleanly through mid-gap, zero crossings)
+    \draw[arr] (kin) -- node[elbl, above]{spark\\groups} (sparks);
+    \draw[arr] (sparks) -- (kout);
+    \draw[arr] (sparks.south) -- ++(0,-0.55) -| node[elbl, above, pos=0.28]{\code{symbol\_state} upsert} ([xshift=-0.45cm, yshift=4pt]hbase.west) -- ([yshift=4pt]hbase.west);
+
+    % Batch Layer -> Serving Layer
+    \draw[parr] (hdfs) -- (sparkb);
+    \draw[parr] (sparkb.east) -| node[elbl, below, pos=0.25]{\code{baseline} CF} ([xshift=-0.25cm, yshift=-6pt]hbase.west) -- ([yshift=-6pt]hbase.west);
+    \draw[parr] (hbase) -- (ui);
+\end{tikzpicture}%
+}
+\caption{Two-server \textbf{Lambda Architecture} reflecting the live NiFi Groovy fork, Kafka-to-HDFS certificate archival, Spark speed layer, and HBase serving layer. Solid elements are active in PM2; dashed elements are planned for PM3.}
+\label{fig:architecture}
+\end{figure}
+
+\noindent\textbf{Data Flows \& Current Status:}
+\begin{itemize}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+    \item \textbf{Speed Path (Live):} Binance tickers (every 10~s) and filtered CertStream domains enter Kafka (\code{crypto-\allowbreak market}, \code{cyber-\allowbreak certs}) via NiFi. Spark consumes both topics in 10~s micro-batches (\code{crypto-\allowbreak market-\allowbreak spark}, \code{cyber-\allowbreak certs-\allowbreak spark}), outputting enriched streams (\code{crypto-\allowbreak processed}, \code{cyber-\allowbreak certs-\allowbreak processed}) and upserting latest symbol state to HBase \code{symbol\_state}.
+    \item \textbf{Batch Path (Archival Live, Analytics Planned):} NiFi forks every 60th Binance poll (10-minute cadence) directly to daily HDFS files (\code{/data\slash raw\slash crypto-\allowbreak market/}) and archives \code{cyber-\allowbreak certs} hourly from Kafka (\code{cyber-\allowbreak certs-\allowbreak nifi}) to \code{/data\slash raw\slash cyber-\allowbreak certs/}. In PM3, Spark Batch jobs will read HDFS to compute per-symbol baselines (written to HBase \code{baseline} CF) and train ML models.
+    \item \textbf{Serving Path (Schema Provisioned, UI Planned):} HBase 2.5.16 (backed by \code{hdfs://localhost:\allowbreak 9000\slash hbase}) already hosts \code{symbol\_state} and \code{anomaly\_events}, serving low-latency queries for the PM3 dashboard and alerting engine.
+\end{itemize}
+
+% ============================================================================
+\section{Analytical Approach}
+% ============================================================================
+
+Building on the normalized streams and HDFS archive delivered in PM2, Milestone 3 will implement three analytical tasks mapped cleanly across the Lambda layers (Table~\ref{tab:analytics}):
+
+\begin{enumerate}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+    \item \textbf{Market Anomaly Detection (Unsupervised Time-Series):} Score live \code{price\_return\_percent}, \code{net\_trade\_count\_per\_second}, and \code{net\_quote\_volume\_per\_second} against historical per-symbol distributions using robust \textbf{Modified Z-Scores (MAD)} and \textbf{Isolation Forest} models to detect abnormal pumps or volume surges despite heavy-tailed crypto volatility.
+    \item \textbf{Phishing / Typosquatting Domain Classification (Supervised / Heuristic NLP):} Expand beyond the current \code{crypto} substring filter using Levenshtein/Jaro--Winkler similarity against curated crypto brands/tickers, lexical entropy, suspicious TLD indicators, and a lightweight classifier (e.g., Logistic Regression / Gradient Boosted Trees) to score newly registered domains.
+    \item \textbf{Cross-Stream Temporal Correlation:} Perform sliding-window correlation (1--15~min windows) between anomalous Binance market bursts and spikes in suspicious certificates targeting the same ecosystem to flag coordinated scam campaigns while suppressing isolated false positives.
+\end{enumerate}
+
+\begin{table}[!htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{L{2.7cm} Y Y}
+\toprule
+\textbf{Analytical Task} & \textbf{Speed Layer (Spark Streaming)} & \textbf{Batch Layer (Spark Batch on HDFS)} \\
+\midrule
+Market Anomaly Detection &
+Computes real-time deltas and evaluates live z-scores/model inference against HBase \code{baseline} CF. &
+Periodically recomputes per-symbol rolling means, MAD/quantiles, and retrains Isolation Forest models over HDFS \code{/data\slash raw\slash crypto-market/}. \\
+\addlinespace
+Phishing Domain Scoring &
+Applies regex/fuzzy filters and trained classifier inference to incoming \code{cyber-certs-processed} domains. &
+Trains and evaluates domain classifiers on historical certificate archives and updates crypto brand/ticker watchlists. \\
+\addlinespace
+Cross-Stream Correlation &
+Correlates live market spikes with windowed certificate surges; writes alerts to HBase \code{anomaly\_events}. &
+Analyzes historical lead times between certificate registration waves and price/volume pumps to calibrate alert thresholds. \\
+\bottomrule
+\end{tabularx}
+\caption{Planned allocation of analytical tasks between Speed and Batch layers.}
+\label{tab:analytics}
+\end{table}
+
+\FloatBarrier
+
+\noindent\textbf{End-User Result Presentation (PM3):} Powered by HBase (\code{symbol\_state}, \code{baseline}, \code{anomaly\_events}), outputs will be presented to traders and Cyber Threat Intelligence (CTI) analysts through: (1) \textbf{Real-Time Threat Alerts} (dashboard notifications/webhooks detailing the affected ticker, suspicious domains, and z-score deviation), (2) a \textbf{Live Monitoring Dashboard} (e.g., Grafana or Streamlit displaying synchronized certificate-rate and Binance market timelines with ecosystem filters), and (3) a \textbf{Historical Campaign Explorer} for auditing past scam waves and dynamically updated thresholds.
+
+\end{document}
