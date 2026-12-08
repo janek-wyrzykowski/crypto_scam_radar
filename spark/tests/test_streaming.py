@@ -397,6 +397,15 @@ class NormalizeRecordsTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--hbase-thrift-port", "70000"])
 
+    def test_parses_and_validates_max_offsets_per_trigger(self):
+        self.assertEqual(parse_args([]).max_offsets_per_trigger, 10000)
+        self.assertEqual(
+            parse_args(["--max-offsets-per-trigger", "500"]).max_offsets_per_trigger,
+            500,
+        )
+        with self.assertRaises(SystemExit):
+            parse_args(["--max-offsets-per-trigger", "0"])
+
 
 if __name__ == "__main__":
     unittest.main()

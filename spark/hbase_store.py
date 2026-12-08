@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Iterable, Mapping
+import time
+from typing import Any, Callable, Iterable, Mapping
 
 import happybase
+
+try:
+    from thriftpy2.transport import TTransportException
+
+    RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
+        OSError,
+        EOFError,
+        TTransportException,
+    )
+except ImportError:  # pragma: no cover - optional direct import
+    RETRYABLE_ERRORS = (OSError, EOFError)
 
 
 STATE_COLUMNS = (
@@ -66,7 +78,7 @@ def encode_symbol_state(
 
 
 class HBaseStateWriter:
-    """Bulk-upsert latest accepted state with replay and stale-row guards."""
+    """Bulk-upsert latest accepted state with replay, stale-row, and retry guards."""
 
     def __init__(
         self,
@@ -74,6 +86,11 @@ class HBaseStateWriter:
         port: int = 9090,
         table_name: str = "crypto_scam_radar:symbol_state",
         batch_size: int = 10000,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 0.5,
+        timeout_ms: int = 10000,
+        connection_factory: Callable[..., Any] = happybase.Connection,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if not host.strip():
             raise ValueError("HBase Thrift host must not be empty")
@@ -83,34 +100,54 @@ class HBaseStateWriter:
             raise ValueError("HBase table name must not be empty")
         if batch_size < 1:
             raise ValueError("HBase batch size must be positive")
+        if max_retries < 0:
+            raise ValueError("HBase max retries must be zero or greater")
+        if retry_backoff_seconds < 0:
+            raise ValueError("HBase retry backoff must be zero or greater")
+        if timeout_ms < 1:
+            raise ValueError("HBase timeout must be positive")
 
+        self._host = host
+        self._port = port
         self._table_name = table_name
+        self._encoded_table_name = table_name.encode("utf-8")
         self._batch_size = batch_size
-        self._connection = happybase.Connection(host=host, port=port, timeout=10000)
-        existing_tables = set(self._connection.tables())
-        encoded_table_name = table_name.encode("utf-8")
-        if encoded_table_name not in existing_tables:
-            self._connection.close()
-            raise RuntimeError(
-                f"HBase table {table_name!r} does not exist; create it before "
-                "starting the Spark stream"
-            )
-        self._table = self._connection.table(encoded_table_name)
+        self._max_retries = max_retries
+        self._retry_backoff_seconds = retry_backoff_seconds
+        self._timeout_ms = timeout_ms
+        self._connection_factory = connection_factory
+        self._sleep = sleep_fn
+        self._connection = None
+        self._table = None
+        self._connect(verify_table=True)
 
-    def write(self, rows: Iterable[Mapping[str, Any]]) -> int:
-        """Bulk-upsert newer symbol states; retries and stale rows are ignored."""
-        updates = {}
-        for row in rows:
-            record = row.asDict(recursive=False) if hasattr(row, "asDict") else row
-            row_key, values, timestamp = encode_symbol_state(record)
-            close_time = int(values[b"latest:exchange_close_time_ms"])
-            current = updates.get(row_key)
-            if current is None or close_time > current[2]:
-                updates[row_key] = (values, timestamp, close_time)
+    def _connect(self, verify_table: bool = False) -> None:
+        connection = self._connection_factory(
+            host=self._host, port=self._port, timeout=self._timeout_ms
+        )
+        if verify_table:
+            existing_tables = set(connection.tables())
+            if self._encoded_table_name not in existing_tables:
+                connection.close()
+                raise RuntimeError(
+                    f"HBase table {self._table_name!r} does not exist; create it "
+                    "before starting the Spark stream"
+                )
+        self._connection = connection
+        self._table = connection.table(self._encoded_table_name)
 
-        if not updates:
-            return 0
+    def _close_quietly(self) -> None:
+        if self._connection is not None:
+            try:
+                self._connection.close()
+            except Exception:
+                pass
+            self._connection = None
+            self._table = None
 
+    def _write_updates(
+        self, updates: dict[bytes, tuple[dict[bytes, bytes], int, int]]
+    ) -> int:
         existing_rows = dict(
             self._table.rows(
                 list(updates),
@@ -143,5 +180,33 @@ class HBaseStateWriter:
                     count += 1
         return count
 
+    def write(self, rows: Iterable[Mapping[str, Any]]) -> int:
+        """Bulk-upsert newer symbol states; reconnects with bounded retries."""
+        updates = {}
+        for row in rows:
+            record = row.asDict(recursive=False) if hasattr(row, "asDict") else row
+            row_key, values, timestamp = encode_symbol_state(record)
+            close_time = int(values[b"latest:exchange_close_time_ms"])
+            current = updates.get(row_key)
+            if current is None or close_time > current[2]:
+                updates[row_key] = (values, timestamp, close_time)
+
+        if not updates:
+            return 0
+
+        for attempt in range(self._max_retries + 1):
+            try:
+                if self._table is None:
+                    self._connect(verify_table=False)
+                return self._write_updates(updates)
+            except RETRYABLE_ERRORS:
+                self._close_quietly()
+                if attempt >= self._max_retries:
+                    raise
+                delay = self._retry_backoff_seconds * (2**attempt)
+                if delay > 0:
+                    self._sleep(delay)
+        return 0  # pragma: no cover - loop always returns or raises
+
     def close(self) -> None:
-        self._connection.close()
+        self._close_quietly()

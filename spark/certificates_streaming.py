@@ -73,6 +73,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Micro-batch interval (default: %(default)s)",
     )
     parser.add_argument(
+        "--max-offsets-per-trigger",
+        type=int,
+        default=2000,
+        help="Maximum Kafka messages read per micro-batch (default: %(default)s)",
+    )
+    parser.add_argument(
         "--console-rows",
         type=int,
         default=20,
@@ -81,6 +87,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.console_rows < 0:
         parser.error("--console-rows must be zero or greater")
+    if args.max_offsets_per_trigger < 1:
+        parser.error("--max-offsets-per-trigger must be one or greater")
     if args.output_topic == CERTIFICATE_TOPIC:
         parser.error("--output-topic must not be the input topic")
     return args
@@ -95,6 +103,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         .option("kafka.group.id", "cyber-certs-spark")
         .option("subscribe", CERTIFICATE_TOPIC)
         .option("startingOffsets", args.starting_offsets)
+        .option("maxOffsetsPerTrigger", args.max_offsets_per_trigger)
         .option("includeHeaders", "true")
         .option("kafka.allow.auto.create.topics", "false")
         .load()
