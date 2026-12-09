@@ -22,7 +22,7 @@ def callback(message, context):
     if message.get("message_type") == "dns_entries":
         try:
             send_to_nifi(nifi_socket, message)
-        except:
+        except Exception as e:
             print(f"[-] Error sending to NiFi ({e}), reconnecting...")
             nifi_socket = reconnect_nifi()
 
@@ -34,7 +34,7 @@ def reconnect_nifi():
             s.connect((NIFI_SERVER_IP, NIFI_SERVER_PORT))
             print("[+] Connected to NiFi!")
             return s
-        except Exception:
+        except Exception as e:
             print(f"[-] NiFi connection failed, ({e}), retrying in 5s...")
             time.sleep(5)
 

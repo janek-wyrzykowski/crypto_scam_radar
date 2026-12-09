@@ -10,6 +10,11 @@ from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import LongType, MapType, StringType, StructField, StructType
 
+if __package__:
+    from .domain_keywords import annotate_crypto_domains
+else:
+    from domain_keywords import annotate_crypto_domains
+
 
 DEFAULT_RAW_MARKET_PATH = "hdfs://localhost:9000/data/raw/crypto-market"
 DEFAULT_CURATED_MARKET_PATH = "hdfs://localhost:9000/data/curated/crypto-market"
@@ -281,10 +286,11 @@ def curate_cert_raw(raw_lines: DataFrame) -> DataFrame:
         .alias("event_date"),
     )
 
-    valid_dedup = curated.filter(F.col("is_valid")).dropDuplicates(
+    annotated = annotate_crypto_domains(curated, domain_col="domain")
+    valid_dedup = annotated.filter(F.col("is_valid")).dropDuplicates(
         ["domain", "event_timestamp_ms"]
     )
-    invalid_rows = curated.filter(~F.col("is_valid"))
+    invalid_rows = annotated.filter(~F.col("is_valid"))
     return valid_dedup.unionByName(invalid_rows)
 
 

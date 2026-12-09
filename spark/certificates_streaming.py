@@ -10,8 +10,10 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 if __package__:
+    from .domain_keywords import annotate_crypto_domains
     from .streaming import CERTIFICATE_TOPIC, normalize_records
 else:
+    from domain_keywords import annotate_crypto_domains
     from streaming import CERTIFICATE_TOPIC, normalize_records
 
 
@@ -30,16 +32,20 @@ CERTIFICATE_OUTPUT_FIELDS = (
     "is_valid",
     "validation_errors",
     "domain",
+    "is_crypto_related",
+    "matched_keywords",
+    "matched_ecosystems",
     "raw_value",
 )
 
 
 def normalize_certificate_records(kafka_records: DataFrame) -> DataFrame:
-    """Keep the certificate feed's normalized fields and discard market rows."""
-    return (
-        normalize_records(kafka_records)
-        .filter(F.col("source_topic") == CERTIFICATE_TOPIC)
-        .select(*CERTIFICATE_OUTPUT_FIELDS)
+    """Keep the certificate feed's normalized fields and tag crypto ecosystems."""
+    base = normalize_records(kafka_records).filter(
+        F.col("source_topic") == CERTIFICATE_TOPIC
+    )
+    return annotate_crypto_domains(base, domain_col="domain").select(
+        *CERTIFICATE_OUTPUT_FIELDS
     )
 
 
