@@ -205,6 +205,78 @@ class BatchPipelineTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_baseline_args(["--min-samples", "0"])
 
+    def test_market_input_vs_output_completeness_and_field_consistency(self):
+        """Compare raw input records against curated Parquet for zero silent loss."""
+        expected_by_key = {
+            ("BTCUSDT", 1796744400000): (64500.5, 1200000.25, 15000),
+            ("BTCUSDT", 1796745000000): (64823.0, 1250000.75, 15450),
+            ("ETHUSDT", 1796744400000): (3200.0, 800000.0, 9000),
+            ("SOLUSDT", 1796744400000): (185.25, 450000.5, 6200),
+        }
+        raw_lines = [
+            self._market_line(sym, ts, price, count, vol, poll_id=f"p-{sym}-{ts}")
+            for (sym, ts), (price, vol, count) in expected_by_key.items()
+        ]
+        # Add 1 exact duplicate + 2 malformed/invalid records
+        raw_lines.append(
+            self._market_line("BTCUSDT", 1796744400000, 64500.5, 15000, 1200000.25, "dup")
+        )
+        raw_lines.append("{corrupt-json")
+        raw_lines.append(self._market_line("BADUSDT", 1796744400000, -1.0, 10, 100.0, "bad"))
+
+        raw_df = self.spark.createDataFrame([(line,) for line in raw_lines], ["value"])
+        curated = curate_market_raw(raw_df)
+        rows = curated.collect()
+
+        valid_rows = [r for r in rows if r.is_valid]
+        invalid_rows = [r for r in rows if not r.is_valid]
+
+        # Completeness invariant: unique_valid + exact_duplicates + invalid == total raw input
+        self.assertEqual(len(valid_rows), len(expected_by_key))
+        self.assertEqual(len(invalid_rows), 2)
+        self.assertEqual(len(valid_rows) + 1 + len(invalid_rows), len(raw_lines))
+
+        # Field-level consistency check: every valid input value preserved exactly
+        actual_by_key = {
+            (r.symbol, r.exchange_close_time_ms): (
+                r.last_price,
+                r.quote_volume,
+                r.trade_count,
+            )
+            for r in valid_rows
+        }
+        self.assertEqual(set(actual_by_key.keys()), set(expected_by_key.keys()))
+        for key, (exp_price, exp_vol, exp_cnt) in expected_by_key.items():
+            act_price, act_vol, act_cnt = actual_by_key[key]
+            self.assertAlmostEqual(act_price, exp_price)
+            self.assertAlmostEqual(act_vol, exp_vol)
+            self.assertEqual(act_cnt, exp_cnt)
+
+    def test_cert_input_vs_output_completeness_and_ecosystem_consistency(self):
+        """Compare raw certificate lines against curated output for completeness."""
+        raw_lines = [
+            '{"timestamp":1795645304258,"value":binance-airdrop.xyz}',
+            '{"timestamp":1795645305000,"value":"secure-metamask.io."}',
+            '{"timestamp":1795645306000,"value":"method-analytics.com"}',
+            '{"timestamp":1795645307000,"value":"   "}',
+        ]
+        raw_df = self.spark.createDataFrame([(line,) for line in raw_lines], ["value"])
+        curated = curate_cert_raw(raw_df).collect()
+
+        valid = {r.domain: r for r in curated if r.is_valid}
+        invalid = [r for r in curated if not r.is_valid]
+
+        self.assertEqual(len(valid) + len(invalid), len(raw_lines))
+        self.assertEqual(
+            set(valid.keys()),
+            {"binance-airdrop.xyz", "secure-metamask.io", "method-analytics.com"},
+        )
+        self.assertTrue(valid["binance-airdrop.xyz"].is_crypto_related)
+        self.assertIn("binance", valid["binance-airdrop.xyz"].matched_ecosystems)
+        self.assertTrue(valid["secure-metamask.io"].is_crypto_related)
+        self.assertIn("wallets", valid["secure-metamask.io"].matched_ecosystems)
+        self.assertFalse(valid["method-analytics.com"].is_crypto_related)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,24 @@
+# Provision HBase namespace and tables for Crypto Scam Radar.
+# Run with: HBASE_CONF_DIR=/opt/bigdata/hbase/conf /opt/bigdata/hbase/bin/hbase shell infra/setup_hbase_tables.hbase
+
+begin
+  create_namespace 'crypto_scam_radar'
+rescue => e
+  puts "Namespace crypto_scam_radar already exists: #{e.message}"
+end
+
+unless exists?('crypto_scam_radar:symbol_state')
+  create 'crypto_scam_radar:symbol_state',
+    { NAME => 'latest', VERSIONS => 1 },
+    { NAME => 'meta', VERSIONS => 1 },
+    { NAME => 'baseline', VERSIONS => 1 }
+end
+
+unless exists?('crypto_scam_radar:anomaly_events')
+  create 'crypto_scam_radar:anomaly_events',
+    { NAME => 'signal', VERSIONS => 1 },
+    { NAME => 'source', VERSIONS => 1 }
+end
+
+list_namespace_tables 'crypto_scam_radar'
+exit

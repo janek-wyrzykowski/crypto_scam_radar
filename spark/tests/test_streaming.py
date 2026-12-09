@@ -406,6 +406,48 @@ class NormalizeRecordsTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(["--max-offsets-per-trigger", "0"])
 
+    def test_streaming_normalization_preserves_input_completeness_and_consistency(self):
+        """Verify input vs. normalized output record counts and numeric consistency."""
+        input_payloads = [
+            (
+                "crypto-market",
+                '{"symbol":"BTCUSDT","lastPrice":"65000.5","priceChangePercent":"2.1",'
+                '"quoteVolume":"1200000.25","count":"420","closeTime":"1700000000000"}',
+            ),
+            (
+                "crypto-market",
+                '{"symbol":"ETHUSDT","lastPrice":"3200.0","priceChangePercent":"-0.4",'
+                '"quoteVolume":"500000.0","count":"210","closeTime":"1700000000000"}',
+            ),
+            ("crypto-market", "{malformed-json"),
+            ("cyber-certs", "Binance-Airdrop.xyz."),
+            ("cyber-certs", "   "),
+        ]
+        source = None
+        for topic, payload in input_payloads:
+            part = self.kafka_source(topic, payload)
+            source = part if source is None else source.unionByName(part)
+
+        output_rows = normalize_records(source).collect()
+
+        # Zero silent drops: total output rows == total input rows
+        self.assertEqual(len(output_rows), len(input_payloads))
+        valid_market = {
+            r.symbol: (r.last_price, r.quote_volume, r.trade_count)
+            for r in output_rows
+            if r.source_topic == "crypto-market" and r.is_valid
+        }
+        invalid_rows = [r for r in output_rows if not r.is_valid]
+
+        self.assertEqual(
+            valid_market,
+            {
+                "BTCUSDT": (65000.5, 1200000.25, 420),
+                "ETHUSDT": (3200.0, 500000.0, 210),
+            },
+        )
+        self.assertEqual(len(invalid_rows), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
