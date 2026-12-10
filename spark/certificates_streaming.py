@@ -10,8 +10,10 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 if __package__:
+    from .domain_keywords import annotate_crypto_domains
     from .streaming import CERTIFICATE_TOPIC, normalize_records
 else:
+    from domain_keywords import annotate_crypto_domains
     from streaming import CERTIFICATE_TOPIC, normalize_records
 
 
@@ -30,16 +32,20 @@ CERTIFICATE_OUTPUT_FIELDS = (
     "is_valid",
     "validation_errors",
     "domain",
+    "is_crypto_related",
+    "matched_keywords",
+    "matched_ecosystems",
     "raw_value",
 )
 
 
 def normalize_certificate_records(kafka_records: DataFrame) -> DataFrame:
-    """Keep the certificate feed's normalized fields and discard market rows."""
-    return (
-        normalize_records(kafka_records)
-        .filter(F.col("source_topic") == CERTIFICATE_TOPIC)
-        .select(*CERTIFICATE_OUTPUT_FIELDS)
+    """Keep the certificate feed's normalized fields and tag crypto ecosystems."""
+    base = normalize_records(kafka_records).filter(
+        F.col("source_topic") == CERTIFICATE_TOPIC
+    )
+    return annotate_crypto_domains(base, domain_col="domain").select(
+        *CERTIFICATE_OUTPUT_FIELDS
     )
 
 
@@ -73,6 +79,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Micro-batch interval (default: %(default)s)",
     )
     parser.add_argument(
+        "--max-offsets-per-trigger",
+        type=int,
+        default=2000,
+        help="Maximum Kafka messages read per micro-batch (default: %(default)s)",
+    )
+    parser.add_argument(
         "--console-rows",
         type=int,
         default=20,
@@ -81,6 +93,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.console_rows < 0:
         parser.error("--console-rows must be zero or greater")
+    if args.max_offsets_per_trigger < 1:
+        parser.error("--max-offsets-per-trigger must be one or greater")
     if args.output_topic == CERTIFICATE_TOPIC:
         parser.error("--output-topic must not be the input topic")
     return args
@@ -95,6 +109,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         .option("kafka.group.id", "cyber-certs-spark")
         .option("subscribe", CERTIFICATE_TOPIC)
         .option("startingOffsets", args.starting_offsets)
+        .option("maxOffsetsPerTrigger", args.max_offsets_per_trigger)
         .option("includeHeaders", "true")
         .option("kafka.allow.auto.create.topics", "false")
         .load()

@@ -9,7 +9,12 @@ class CertificateStreamArgsTest(unittest.TestCase):
 
         self.assertEqual(args.output_topic, "cyber-certs-processed")
         self.assertEqual(args.starting_offsets, "latest")
+        self.assertEqual(args.max_offsets_per_trigger, 2000)
 
     def test_rejects_output_to_input_topic(self):
         with self.assertRaises(SystemExit):
             parse_args(["--output-topic", "cyber-certs"])
+
+    def test_rejects_non_positive_max_offsets_per_trigger(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--max-offsets-per-trigger", "0"])

@@ -1,37 +1,39 @@
-# Spark streaming module
+# Spark Speed & Batch Processing Module
 
-This module reads cryptocurrency ticker messages from Kafka, checks and
-normalizes them with Spark, and publishes the results back to Kafka. It can
-also keep the latest accepted ticker for each symbol in HBase.
-
-The pipeline is a data-processing foundation, not a scam classifier: it
-calculates changes between ticker snapshots but does not yet label coins as
-safe or suspicious.
+This module implements both the **Speed Layer** (Structured Streaming over Kafka)
+and the **Batch Layer** (HDFS raw-to-Parquet curation and per-symbol baseline
+views) of the Crypto Scam Radar **Lambda Architecture**.
 
 ## The pipeline in plain language
 
 | Component | What it does |
 | --- | --- |
-| **Binance** | Provides ticker snapshots. Each snapshot contains rolling 24-hour totals. |
-| **CertStream** | Streams newly observed domain names from Certificate Transparency activity. The current feed provides domain names, not full certificate records. |
-| **NiFi** | Polls Binance every 10 seconds and splits each response into one message per symbol. Its certificate flow receives CertStream events and publishes domain names. |
-| **Kafka** | Holds messages so Spark can read them: `crypto-market` for tickers and `cyber-certs` for certificate domains. |
-| **Spark** | Parses each message, checks required fields, compares snapshots for each symbol, and writes normalized results to Kafka. |
-| **HBase (optional)** | Stores the latest accepted state per symbol instead of keeping every incoming message. |
+| **Binance** | Provides 24-hour rolling ticker snapshots for all active spot pairs. |
+| **CertStream (VPS)** | Streams newly observed domain names from Certificate Transparency logs via `certstream-server-rust` + `python/batch_forwarder.py`. |
+| **NiFi** | Polls Binance every 10 s (routing 100% to Kafka and forking every 60th poll / 10 min directly to HDFS `/data/raw/crypto-market/`). Filters CertStream domains with the multi-ecosystem regex from `domain_keywords.py`, publishes to Kafka `cyber-certs`, and archives hourly to HDFS `/data/raw/cyber-certs/`. |
+| **Kafka** | Durable 7-day buffer decoupling ingestion (`crypto-market`, `cyber-certs`) from Speed Layer outputs (`crypto-processed`, `cyber-certs-processed`). |
+| **Spark Speed Layer** | `streaming.py` (normalizes tickers, computes stateful per-symbol deltas, writes `crypto-processed` & HBase `symbol_state:latest`) and `certificates_streaming.py` (normalizes & tags domains by crypto ecosystem, writes `cyber-certs-processed`). |
+| **Spark Batch Layer** | `batch_curate.py` curates `/data/raw/` into Snappy-compressed date-partitioned Parquet under `/data/curated/`; `batch_baselines.py` computes robust per-symbol baselines (median, MAD, mean, std, p95) and writes them to Parquet and HBase `symbol_state:baseline`. |
+| **HBase Serving Layer** | Stores latest symbol state + batch baselines in `crypto_scam_radar:symbol_state` (`latest`, `meta`, `baseline` CFs) and reverse-timestamp alerts in `crypto_scam_radar:anomaly_events` (`signal`, `source` CFs). |
 
-Market-data path:
+Market-data path (Lambda Speed + Batch):
 
 ```text
-Binance -> NiFi -> Kafka (crypto-market) -> Spark
-                                           |-> Kafka (crypto-processed)
-                                           `-> HBase (optional)
+Binance -> NiFi --(10s)--> Kafka (crypto-market) -> Spark streaming.py
+            |                                         |-> Kafka (crypto-processed)
+            |                                         `-> HBase symbol_state (latest/meta)
+            `--(10 min)--> HDFS (/data/raw/crypto-market)
+                             -> Spark batch_curate.py -> HDFS (/data/curated/crypto-market)
+                             -> Spark batch_baselines.py -> HBase symbol_state (baseline)
 ```
 
-Certificate-domain path:
+Certificate-domain path (Lambda Speed + Batch):
 
 ```text
-CertStream server -> python/forwarder.py -> NiFi -> Kafka (cyber-certs)
-                                                   -> Spark -> Kafka (cyber-certs-processed)
+CertStream (VPS) -> batch_forwarder.py -> NiFi -> Kafka (cyber-certs)
+                                                    |-> Spark certificates_streaming.py -> Kafka (cyber-certs-processed)
+                                                    `-> NiFi archiver -> HDFS (/data/raw/cyber-certs)
+                                                          -> Spark batch_curate.py -> HDFS (/data/curated/cyber-certs)
 ```
 
 The market and certificate feeds have separate Spark entry points below.
@@ -80,18 +82,24 @@ dates, so it cannot produce those fields.
 
 ## What is stored
 
-The current policy is to avoid archiving every raw ticker message:
-
-- Spark's **checkpoint** remembers stream progress and prior per-symbol
-  snapshots. Keep it between runs; a new or deleted checkpoint loses that
-  Spark state.
-- HBase's `crypto_scam_radar:symbol_state` table has one row per symbol. When
-  HBase writing is enabled, Spark upserts the latest accepted snapshot for
-  each symbol in a batch. Kafka timestamps and exchange close times prevent
-  duplicate or older snapshots from replacing newer state.
-- The `baseline` column family and `anomaly_events` table are reserved for
-  future baseline statistics and suspicious-event records. Spark does not
-  populate them yet.
+- **HDFS Raw Archive (`/data/raw/`):** Immutable raw JSONL archives written by
+  NiFi (10-minute Binance snapshots in daily UTC folders; hourly CertStream
+  domains in hourly UTC folders).
+- **HDFS Curated Parquet (`/data/curated/`):** Typed, deduplicated, Snappy-compressed
+  Parquet tables partitioned by `event_date` (`crypto-market`, `cyber-certs`, and
+  `symbol-baselines`), produced by `batch_curate.py` and `batch_baselines.py`.
+- **HDFS Model Registry (`/models/`):** Planned storage for versioned trained ML
+  models and metadata exported by Batch Layer training jobs and loaded by Speed
+  Layer inference.
+- **Spark Checkpoints:** Persist Kafka offsets and stateful per-symbol snapshot
+  history across restarts (use `hdfs://localhost:9000/spark/checkpoints/...` for
+  reboot-safe durability).
+- **HBase (`crypto_scam_radar:symbol_state` & `anomaly_events`):**
+  - `symbol_state` stores one compact row per symbol (`latest` and `meta` CFs
+    updated by the Speed Layer; `baseline` CF updated by `batch_baselines.py`),
+    avoiding unbounded raw-event duplication in HBase.
+  - `anomaly_events` (`signal` and `source` CFs) stores detected alerts ordered
+    newest-first via reverse-timestamp RowKeys (`HBaseAnomalyWriter`).
 
 ## Run locally
 
@@ -231,6 +239,35 @@ Then run:
 ```text
 scan 'crypto_scam_radar:symbol_state', {LIMIT => 5}
 ```
+
+## Batch curation and baselines (Parquet & HBase)
+
+To curate the raw HDFS archives (`/data/raw/crypto-market` and
+`/data/raw/cyber-certs`) into Snappy-compressed, date-partitioned Parquet under
+`/data/curated/`:
+
+```bash
+/opt/bigdata/spark/bin/spark-submit \
+  --master 'local[2]' \
+  --driver-memory 1g \
+  spark/batch_curate.py \
+  --dataset all
+```
+
+Then compute per-symbol robust baselines (median, MAD, mean, std, p95) from the
+curated market Parquet and optionally write them to HBase's `baseline` column
+family in `crypto_scam_radar:symbol_state`:
+
+```bash
+/opt/bigdata/spark/bin/spark-submit \
+  --master 'local[2]' \
+  --driver-memory 1g \
+  spark/batch_baselines.py \
+  --hbase-thrift-host 127.0.0.1 --hbase-thrift-port 9090
+```
+
+Omit `--hbase-thrift-host` to write only the Parquet baseline snapshot
+(`/data/curated/symbol-baselines`).
 
 ## Run the tests
 

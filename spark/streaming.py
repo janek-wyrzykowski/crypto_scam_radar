@@ -350,6 +350,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Micro-batch interval (default: %(default)s)",
     )
     parser.add_argument(
+        "--max-offsets-per-trigger",
+        type=int,
+        default=10000,
+        help="Maximum Kafka messages read per micro-batch (default: %(default)s)",
+    )
+    parser.add_argument(
         "--console-rows",
         type=int,
         default=20,
@@ -374,6 +380,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.console_rows < 0:
         parser.error("--console-rows must be zero or greater")
+    if args.max_offsets_per_trigger < 1:
+        parser.error("--max-offsets-per-trigger must be one or greater")
     # Remove whitespace around user-provided topic names before validating
     # them and passing the list to Kafka's subscribe option.
     args.topics = tuple(topic.strip() for topic in args.topics.split(",") if topic.strip())
@@ -417,6 +425,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         .option("kafka.group.id", "crypto-market-spark")
         .option("subscribe", topic_list)
         .option("startingOffsets", args.starting_offsets)
+        .option("maxOffsetsPerTrigger", args.max_offsets_per_trigger)
         .option("includeHeaders", "true")
         # Do not let a typo or stale NiFi topic name create a new broker topic.
         .option("kafka.allow.auto.create.topics", "false")
