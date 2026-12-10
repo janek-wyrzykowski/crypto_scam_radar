@@ -359,24 +359,25 @@ def main(argv: Sequence[str] | None = None) -> None:
                     args.raw_market_path
                 )
             )
-            curated_market = curate_market_raw(raw_market).persist()
-            try:
-                stats = curated_market.agg(
+            curated_market = curate_market_raw(raw_market)
+            write_curated_parquet(
+                curated_market, args.curated_market_path, args.write_mode
+            )
+            stats = (
+                spark.read.parquet(args.curated_market_path)
+                .agg(
                     F.count("*").alias("total"),
                     F.sum(F.when(F.col("is_valid"), 1).otherwise(0)).alias("valid"),
                     F.countDistinct("symbol").alias("symbols"),
                     F.countDistinct("event_date").alias("dates"),
-                ).first()
-                write_curated_parquet(
-                    curated_market, args.curated_market_path, args.write_mode
                 )
-                print(
-                    f"Curated market Parquet -> {args.curated_market_path}: "
-                    f"total={stats.total}, valid={stats.valid}, "
-                    f"symbols={stats.symbols}, dates={stats.dates}"
-                )
-            finally:
-                curated_market.unpersist()
+                .first()
+            )
+            print(
+                f"Curated market Parquet -> {args.curated_market_path}: "
+                f"total={stats.total}, valid={stats.valid}, "
+                f"symbols={stats.symbols}, dates={stats.dates}"
+            )
 
         if args.dataset in ("certs", "all"):
             raw_certs = (
@@ -384,24 +385,25 @@ def main(argv: Sequence[str] | None = None) -> None:
                     args.raw_certs_path
                 )
             )
-            curated_certs = curate_cert_raw(raw_certs).persist()
-            try:
-                stats = curated_certs.agg(
+            curated_certs = curate_cert_raw(raw_certs)
+            write_curated_parquet(
+                curated_certs, args.curated_certs_path, args.write_mode
+            )
+            stats = (
+                spark.read.parquet(args.curated_certs_path)
+                .agg(
                     F.count("*").alias("total"),
                     F.sum(F.when(F.col("is_valid"), 1).otherwise(0)).alias("valid"),
                     F.countDistinct("domain").alias("domains"),
                     F.countDistinct("event_date").alias("dates"),
-                ).first()
-                write_curated_parquet(
-                    curated_certs, args.curated_certs_path, args.write_mode
                 )
-                print(
-                    f"Curated certs Parquet -> {args.curated_certs_path}: "
-                    f"total={stats.total}, valid={stats.valid}, "
-                    f"domains={stats.domains}, dates={stats.dates}"
-                )
-            finally:
-                curated_certs.unpersist()
+                .first()
+            )
+            print(
+                f"Curated certs Parquet -> {args.curated_certs_path}: "
+                f"total={stats.total}, valid={stats.valid}, "
+                f"domains={stats.domains}, dates={stats.dates}"
+            )
     finally:
         spark.stop()
 

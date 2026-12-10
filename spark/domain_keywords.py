@@ -141,46 +141,47 @@ def match_crypto_domain(domain: str | None) -> tuple[bool, list[str], list[str]]
     return bool(matched_keywords), matched_keywords, matched_ecosystems
 
 
+def _build_ecosystem_regex(ecosystem: str) -> str:
+    parts: list[str] = []
+    sub_terms = SUBSTRING_KEYWORDS_BY_ECOSYSTEM.get(ecosystem, ())
+    if sub_terms:
+        parts.append("|".join(re.escape(term) for term in sub_terms))
+    bnd_terms = BOUNDARY_KEYWORDS_BY_ECOSYSTEM.get(ecosystem, ())
+    if bnd_terms:
+        bnd = "|".join(re.escape(term) for term in bnd_terms)
+        parts.append(f"{BOUNDARY_PREFIX}(?:{bnd}){BOUNDARY_SUFFIX}")
+    return f"(?:{'|'.join(parts)})"
+
+
 def annotate_crypto_domains(
     df: "DataFrame", domain_col: str = "domain"
 ) -> "DataFrame":
-    """Add ``is_crypto_related``, ``matched_keywords``, and ``matched_ecosystems``."""
+    """Add ``is_crypto_related``, ``matched_keywords``, and ``matched_ecosystems``.
+
+    Uses two combined regex extractions for keywords and one regex per ecosystem
+    (8 total) so Spark's Catalyst optimizer compiles the plan in milliseconds.
+    """
     from pyspark.sql import functions as F
 
     lower_domain = F.coalesce(F.lower(F.col(domain_col)), F.lit(""))
 
-    keyword_checks = []
-    for term in _all_substring_keywords():
-        keyword_checks.append(
-            F.when(F.instr(lower_domain, term) > 0, F.lit(term))
-        )
-    for term in _all_boundary_keywords():
-        pattern = f"{BOUNDARY_PREFIX}{re.escape(term)}{BOUNDARY_SUFFIX}"
-        keyword_checks.append(
-            F.when(lower_domain.rlike(pattern), F.lit(term))
-        )
+    sub_pattern = "(" + "|".join(re.escape(t) for t in _all_substring_keywords()) + ")"
+    bnd_inner = "|".join(re.escape(t) for t in _all_boundary_keywords())
+    bnd_pattern = f"(?<=^|[.\\-_])({bnd_inner})(?=[.\\-_]|$)"
 
-    matched_keywords = F.filter(
-        F.array(*keyword_checks), lambda item: item.isNotNull()
-    )
+    sub_matches = F.regexp_extract_all(lower_domain, F.lit(sub_pattern), F.lit(1))
+    bnd_matches = F.regexp_extract_all(lower_domain, F.lit(bnd_pattern), F.lit(1))
+    matched_keywords = F.array_distinct(F.concat(sub_matches, bnd_matches))
 
     ecosystem_names = list(SUBSTRING_KEYWORDS_BY_ECOSYSTEM.keys())
     for eco in BOUNDARY_KEYWORDS_BY_ECOSYSTEM:
         if eco not in ecosystem_names:
             ecosystem_names.append(eco)
 
-    ecosystem_checks = []
-    for eco in ecosystem_names:
-        sub_terms = SUBSTRING_KEYWORDS_BY_ECOSYSTEM.get(eco, ())
-        bnd_terms = BOUNDARY_KEYWORDS_BY_ECOSYSTEM.get(eco, ())
-        cond = F.lit(False)
-        for term in sub_terms:
-            cond = cond | (F.instr(lower_domain, term) > 0)
-        for term in bnd_terms:
-            pattern = f"{BOUNDARY_PREFIX}{re.escape(term)}{BOUNDARY_SUFFIX}"
-            cond = cond | lower_domain.rlike(pattern)
-        ecosystem_checks.append(F.when(cond, F.lit(eco)))
-
+    ecosystem_checks = [
+        F.when(lower_domain.rlike(_build_ecosystem_regex(eco)), F.lit(eco))
+        for eco in ecosystem_names
+    ]
     matched_ecosystems = F.filter(
         F.array(*ecosystem_checks), lambda item: item.isNotNull()
     )
