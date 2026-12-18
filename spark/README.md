@@ -269,6 +269,27 @@ family in `crypto_scam_radar:symbol_state`:
 Omit `--hbase-thrift-host` to write only the Parquet baseline snapshot
 (`/data/curated/symbol-baselines`).
 
+## ML training, multi-scenario evaluation, and Model Registry
+
+Install the updated ML dependencies (`scikit-learn`, `joblib`) in the Spark
+virtual environment (`pip install -r spark/requirements.txt`), then run the
+evaluation and model promotion pipeline:
+
+```bash
+/opt/bigdata/spark/bin/spark-submit \
+  --master 'local[2]' \
+  --driver-memory 1g \
+  spark/evaluate_models.py \
+  --registry-uri hdfs://localhost:9000/models \
+  --output-dir evaluation_reports
+```
+
+This evaluates 3 market anomaly detectors across 4 scenarios and 3 phishing
+domain classifiers across 4 scenarios, promotes the winning models into
+`hdfs://localhost:9000/models/<model_name>/latest.json` (loaded by
+`spark/correlation.py`), and writes `evaluation_reports/ml_evaluation_report.json`
+and `evaluation_reports/ml_evaluation_summary.md`.
+
 ## Run the tests
 
 The unit tests use local Spark and do not need a live Kafka broker or HBase
