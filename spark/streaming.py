@@ -10,7 +10,9 @@ import pandas as pd
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
+    BooleanType,
     DoubleType,
+    IntegerType,
     LongType,
     MapType,
     StringType,
@@ -315,6 +317,81 @@ def select_latest_market_state(batch: DataFrame) -> DataFrame:
     )
 
 
+MARKET_SCORE_SCHEMA = StructType(
+    [
+        StructField("kafka_partition", IntegerType(), False),
+        StructField("kafka_offset", LongType(), False),
+        StructField("anomaly_score", DoubleType(), True),
+        StructField("is_anomaly_pred", BooleanType(), True),
+    ]
+)
+
+
+def score_market_batch(
+    batch: DataFrame,
+    model_handle,
+    baselines_df: pd.DataFrame,
+) -> DataFrame:
+    """Attach live ML market anomaly scores using a hot-reloading Model Registry handle."""
+    if __package__:
+        from .ml_market_anomaly import MARKET_FEATURE_COLUMNS, build_market_features
+    else:
+        from ml_market_anomaly import MARKET_FEATURE_COLUMNS, build_market_features
+
+    model, meta = model_handle.get()
+    model_version = f"{meta.get('model_name', 'market_anomaly')}:{meta.get('version', 'unknown')}"
+
+    compared_spark = batch.filter(
+        (F.col("source_topic") == MARKET_TOPIC)
+        & F.col("is_valid")
+        & (F.col("snapshot_comparison_status") == "compared")
+    ).select(
+        "kafka_partition",
+        "kafka_offset",
+        "symbol",
+        "snapshot_interval_seconds",
+        "price_return_percent",
+        "net_quote_volume_per_second",
+        "net_trade_count_per_second",
+        "quote_volume",
+    )
+    compared_pdf = compared_spark.toPandas()
+    if compared_pdf.empty or baselines_df is None or baselines_df.empty:
+        return (
+            batch.withColumn("anomaly_score", F.lit(None).cast(DoubleType()))
+            .withColumn("is_anomaly_pred", F.lit(None).cast(BooleanType()))
+            .withColumn("model_version", F.lit(model_version).cast(StringType()))
+        )
+
+    featured = build_market_features(compared_pdf, baselines_df)
+    if featured.empty:
+        return (
+            batch.withColumn("anomaly_score", F.lit(None).cast(DoubleType()))
+            .withColumn("is_anomaly_pred", F.lit(None).cast(BooleanType()))
+            .withColumn("model_version", F.lit(model_version).cast(StringType()))
+        )
+
+    X = featured[list(MARKET_FEATURE_COLUMNS)].to_numpy(dtype=float)
+    scores = model.anomaly_score(X)
+    preds = model.predict(X)
+    scored_rows = [
+        (int(part), int(off), round(float(score), 6), bool(pred))
+        for part, off, score, pred in zip(
+            featured["kafka_partition"],
+            featured["kafka_offset"],
+            scores,
+            preds,
+        )
+    ]
+    scores_df = batch.sparkSession.createDataFrame(
+        scored_rows, schema=MARKET_SCORE_SCHEMA
+    )
+    return (
+        batch.join(scores_df, on=["kafka_partition", "kafka_offset"], how="left")
+        .withColumn("model_version", F.lit(model_version).cast(StringType()))
+    )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse runtime settings and reject input/output topic feedback loops."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -377,6 +454,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="crypto_scam_radar:symbol_state",
         help="HBase table for per-symbol state (default: %(default)s)",
     )
+    parser.add_argument(
+        "--model-registry-uri",
+        default=None,
+        help=(
+            "Optional Model Registry URI (local path or hdfs://.../models) to "
+            "score market anomalies live in the Speed Layer"
+        ),
+    )
+    parser.add_argument(
+        "--model-name",
+        default="market_anomaly",
+        help="Model name inside the registry (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--model-refresh-seconds",
+        type=float,
+        default=300.0,
+        help="Periodic hot-reload check interval in seconds (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--baselines-path",
+        default=None,
+        help=(
+            "Optional Parquet path to per-symbol baselines (falls back to HBase "
+            "baseline CF when --hbase-thrift-host is configured)"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.console_rows < 0:
         parser.error("--console-rows must be zero or greater")
@@ -398,6 +502,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--hbase-thrift-port must be between 1 and 65535")
     if not args.hbase_state_table.strip():
         parser.error("--hbase-state-table must not be empty")
+    if args.model_refresh_seconds < 0:
+        parser.error("--model-refresh-seconds must be zero or greater")
+    if args.model_registry_uri and not (args.baselines_path or args.hbase_thrift_host):
+        parser.error(
+            "--model-registry-uri requires either --baselines-path or --hbase-thrift-host"
+        )
     return args
 
 
@@ -416,6 +526,45 @@ def main(argv: Sequence[str] | None = None) -> None:
             port=args.hbase_thrift_port,
             table_name=args.hbase_state_table,
         )
+
+    model_handle = None
+    baselines_df: pd.DataFrame | None = None
+    if args.model_registry_uri:
+        if __package__:
+            from .model_registry import HotReloadingModelHandle, ModelRegistry
+        else:
+            from model_registry import HotReloadingModelHandle, ModelRegistry
+
+        registry = ModelRegistry(base_uri=args.model_registry_uri)
+        model_handle = HotReloadingModelHandle(
+            registry=registry,
+            model_name=args.model_name,
+            refresh_interval_seconds=args.model_refresh_seconds,
+        )
+        if args.baselines_path:
+            baselines_df = spark.read.parquet(args.baselines_path).toPandas()
+        else:
+            if __package__:
+                from .hbase_store import HBaseBaselineStore
+            else:
+                from hbase_store import HBaseBaselineStore
+
+            baseline_store = HBaseBaselineStore(
+                host=args.hbase_thrift_host,
+                port=args.hbase_thrift_port,
+                table_name=args.hbase_state_table,
+            )
+            try:
+                baselines_df = pd.DataFrame(list(baseline_store.read().values()))
+            finally:
+                baseline_store.close()
+        print(
+            f"Loaded Speed-Layer market model {model_handle.model_name}:"
+            f"{model_handle.version} from {registry.base_uri} "
+            f"(baselines={len(baselines_df)} symbols, hot-reload every "
+            f"{args.model_refresh_seconds:.0f}s)"
+        )
+
     topic_list = ",".join(args.topics)
     # Structured Streaming resumes offsets from its checkpoint after the first
     # run. The explicit startingOffsets value is used only for a new checkpoint.
@@ -436,25 +585,38 @@ def main(argv: Sequence[str] | None = None) -> None:
     def write_batch(batch: DataFrame, batch_id: int) -> None:
         # Both show() and the Kafka write are actions. Persist this micro-batch
         # so Spark evaluates the source and normalization only once.
-        batch.persist()
+        output_batch = (
+            score_market_batch(batch, model_handle, baselines_df)
+            if model_handle is not None
+            else batch
+        )
+        output_batch.persist()
         try:
             # Report what Spark actually received in this micro-batch. These
             # bytes count Kafka values only, not Kafka protocol overhead or
             # the full pre-SplitJson HTTP response.
-            totals = batch.agg(
+            totals = output_batch.agg(
                 F.count("*").alias("records"),
                 F.sum("message_bytes").alias("payload_bytes"),
             ).first()
             # Console output is intended for development/inspection; zero rows
             # disables it without disabling publication to the output topic.
-            print(
-                f"Micro-batch {batch_id}: records={totals.records}, "
-                f"Kafka value bytes={totals.payload_bytes or 0}"
-            )
+            if model_handle is not None:
+                anomalies = output_batch.filter(F.col("is_anomaly_pred") == True).count()  # noqa: E712
+                print(
+                    f"Micro-batch {batch_id}: records={totals.records}, "
+                    f"Kafka value bytes={totals.payload_bytes or 0}, "
+                    f"anomalies={anomalies} (model={model_handle.version})"
+                )
+            else:
+                print(
+                    f"Micro-batch {batch_id}: records={totals.records}, "
+                    f"Kafka value bytes={totals.payload_bytes or 0}"
+                )
             # A request ID used as the Kafka key lets us measure how many
             # split ticker records and bytes came from each NiFi poll.
             poll_totals = (
-                batch.filter(F.col("source_message_key").isNotNull())
+                output_batch.filter(F.col("source_message_key").isNotNull())
                 .groupBy("source_message_key")
                 .agg(
                     F.count("*").alias("records"),
@@ -468,18 +630,18 @@ def main(argv: Sequence[str] | None = None) -> None:
                     f"records={poll.records}, Kafka value bytes={poll.payload_bytes}"
                 )
             if hbase_state_writer:
-                latest_state = select_latest_market_state(batch).toLocalIterator()
+                latest_state = select_latest_market_state(output_batch).toLocalIterator()
                 written = hbase_state_writer.write(latest_state)
                 print(f"  HBase symbol-state upserts={written}")
             if args.console_rows:
-                batch.show(args.console_rows, truncate=False)
+                output_batch.show(args.console_rows, truncate=False)
             # Kafka expects a string value. Serialize the complete normalized
             # row, including validation errors and the original JSON payload.
             (
-                batch.select(
-                    F.to_json(F.struct(*[F.col(name) for name in batch.columns])).alias(
-                        "value"
-                    )
+                output_batch.select(
+                    F.to_json(
+                        F.struct(*[F.col(name) for name in output_batch.columns])
+                    ).alias("value")
                 )
                 .write.format("kafka")
                 .option("kafka.bootstrap.servers", args.bootstrap_servers)
@@ -488,7 +650,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
         finally:
             # Release cached data even if display or Kafka publication fails.
-            batch.unpersist()
+            output_batch.unpersist()
 
     # foreachBatch lets the same micro-batch be displayed and written to Kafka
     # under one checkpointed streaming query.
